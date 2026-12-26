@@ -8,13 +8,54 @@ Note: All Code owned by Tim
 """
 
 import logging
+import calendar
+import json
+import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
+from pathlib import Path
 from typing import List, Optional
 
 from dedupe import DuplicateFilter
 
 log = logging.getLogger(__name__)
+
+
+def _link_statuses():
+    try:
+        data = json.loads(Path(__file__).with_name("research_link_status.json").read_text())
+        checked = date.fromisoformat(data["checked_on"])
+        if not 0 <= (date.today() - checked).days <= 60:
+            return {}, None
+        return data.get("links", {}), data.get("checked_on")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        log.warning("Research link status file unavailable")
+        return {}, None
+
+
+def _normalize_major(value: str) -> str:
+    text = re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+    text = re.sub(r"^(?:bachelor of (?:science|arts) in|bs in|ba in) ", "", text)
+    aliases = {
+        "computer sci": "computer science", "cs": "computer science",
+        "comp sci": "computer science", "comp engineering": "computer engineering",
+        "mech engineering": "mechanical engineering", "ee": "electrical engineering",
+        "math": "mathematics", "applied math": "applied mathematics",
+        "bio": "biology", "pre med": "pre med",
+    }
+    return aliases.get(text, text)
+
+
+def _major_matches(student_major: str, eligible_major: str) -> bool:
+    student = _normalize_major(student_major)
+    eligible = _normalize_major(eligible_major)
+    if not student or not eligible:
+        return False
+    if eligible == "all majors" or student == eligible:
+        return True
+    # A broad engineering listing can include a specific engineering degree,
+    # but a general engineering student is not automatically a match for a specialty.
+    return eligible == "engineering" and student.endswith(" engineering")
 
 
 @dataclass
@@ -46,8 +87,25 @@ class ResearchOpportunity:
     skills_match: List[str] = field(default_factory=list)
     # values like: "Programming", "Research", "Leadership", "Writing"
     citizenship_required: bool = False
+    # A review confirms the official program page and stated cycle, not admission.
+    verified_on: Optional[str] = None
+    institution_required: Optional[str] = None
+    excluded_institutions: List[str] = field(default_factory=list)
+    eligibility_notes: str = ""
+    link_status: str = "unchecked"
+    link_checked_on: Optional[str] = None
     priority_score: float = 0.0
     days_until_deadline: int = 999
+
+    def has_recent_review(self, today=None) -> bool:
+        """Require a dated editorial review before displaying a catalog entry."""
+        if not self.verified_on:
+            return False
+        try:
+            reviewed = date.fromisoformat(self.verified_on)
+        except ValueError:
+            return False
+        return 0 <= ((today or date.today()) - reviewed).days <= 180
 
     @staticmethod
     def _tokens(value) -> List[str]:
@@ -71,16 +129,8 @@ class ResearchOpportunity:
             if student_year and student_year not in self.eligible_years:
                 return False
 
-        student_major = (profile.get("major") or "").lower()
-        student_discipline = (profile.get("discipline") or "").lower()
-        if self.majors and not any(m.lower() == "all majors" for m in self.majors):
-            major_match = any(
-                m.lower() in student_major or m.lower() in student_discipline
-                or (student_major and student_major in m.lower())
-                for m in self.majors
-            )
-            if not major_match:
-                return False
+        if not any(_major_matches(profile.get("major", ""), m) for m in self.majors):
+            return False
 
         if self.citizenship_required:
             residency = (profile.get("residency") or "").lower()
@@ -162,52 +212,35 @@ class ResearchOpportunity:
         self.priority_score = round(min(score, 100), 2)
 
 
-def _parse_deadline_rolling(deadline_str: str):
-    """Parse a deadline string and roll it forward if past. Returns (display_str, days_until)."""
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+def _parse_deadline_rolling(deadline_str: str, now=None):
+    """Parse the stated date only; never infer a new application cycle."""
+    today = (now or datetime.now()).date()
     if not deadline_str or any(deadline_str.lower().startswith(w) for w in ('rolling', 'varies', 'flexible', 'tbd')):
         return deadline_str, 999
 
-    # Range formats like "February 1 - March 1, 2026" — take the end date
-    if ' - ' in deadline_str:
-        deadline_str = deadline_str.split(' - ')[-1].strip()
-
-    # Strip trailing qualifiers like "for summer", "(annual cycle)", "for fall conference"
-    import re
-    deadline_str = re.sub(r'\s+for\s+\w.*$', '', deadline_str, flags=re.IGNORECASE).strip()
-    deadline_str = re.sub(r'\s*\([^)]*\)$', '', deadline_str).strip()
-
-    formats = ['%B %d, %Y', '%b %d, %Y', '%B %Y', '%b %Y', '%m/%d/%Y', '%Y-%m-%d']
-    deadline_date = None
-    for fmt in formats:
+    # Take the final explicit date in a range, preserving qualifiers for display.
+    months = "|".join(calendar.month_name[1:]) + "|" + "|".join(calendar.month_abbr[1:])
+    dates = list(re.finditer(rf"\b(?:{months})\s+\d{{1,2}},?\s+\d{{4}}\b", deadline_str, re.I))
+    candidates = [(dates[-1].group(), fmt) for fmt in ("%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y")] if dates else []
+    numeric = re.search(r"\b(?:\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\b", deadline_str)
+    if numeric:
+        candidates.extend((numeric.group(), fmt) for fmt in ("%m/%d/%Y", "%Y-%m-%d"))
+    for value, fmt in candidates:
         try:
-            deadline_date = datetime.strptime(deadline_str, fmt)
-            break
+            parsed = datetime.strptime(value, fmt).date()
+            return parsed.strftime("%B %d, %Y"), (parsed - today).days
         except ValueError:
-            continue
-
-    if deadline_date is None:
-        month_map = {
-            'January': 1, 'February': 2, 'March': 3, 'April': 4,
-            'May': 5, 'June': 6, 'July': 7, 'August': 8,
-            'September': 9, 'October': 10, 'November': 11, 'December': 12
-        }
-        for year in ['2025', '2026', '2027']:
-            if year in deadline_str:
-                for month, num in month_map.items():
-                    if month in deadline_str:
-                        deadline_date = datetime(int(year), num, 1)
-                        break
-                break
-
-    if deadline_date is None:
-        return deadline_str, 999
-
-    while deadline_date < today:
-        deadline_date = deadline_date.replace(year=deadline_date.year + 1)
-
-    days_until = (deadline_date - today).days
-    return deadline_date.strftime('%B %d, %Y'), days_until
+            pass
+    month = re.search(rf"\b({months})\s+(\d{{4}})\b", deadline_str, re.I)
+    if month:
+        for fmt in ("%B %Y", "%b %Y"):
+            try:
+                parsed = datetime.strptime(month.group(), fmt).date()
+                end = parsed.replace(day=calendar.monthrange(parsed.year, parsed.month)[1])
+                return deadline_str, (end - today).days
+            except ValueError:
+                pass
+    return deadline_str, 999
 
 
 class ResearchOpportunityAgent:
@@ -218,16 +251,8 @@ class ResearchOpportunityAgent:
         self.opportunities: List[ResearchOpportunity] = []
 
     def research_opportunities(self) -> List[ResearchOpportunity]:
-        self.add_federal_reu_programs()
-        self.add_nih_programs()
-        self.add_nasa_programs()
-        self.add_doe_programs()
-        self.add_other_federal_programs()
-        self.add_identity_focused_programs()
-        self.add_university_programs()
-        self.add_corporate_research()
-        self.add_tech_company_research()
-        self.add_international_programs()
+        self.opportunities = []
+        self.add_reviewed_programs()
         self._drop_duplicates()
 
         # Identity/need-restricted programs (e.g. McNair, LSAMP, NIH UGSP) are
@@ -238,8 +263,15 @@ class ResearchOpportunityAgent:
         include_restricted = bool(self.student_profile.get("financial_need"))
         candidates = [
             o for o in self.opportunities
-            if not o.target_identities
-            or (include_restricted and o.identity_hits(self.student_profile) > 0)
+            if o.has_recent_review()
+            and o.link_status in {"reachable", "restricted"}
+            and (not o.institution_required or
+                 _normalize_major(self.student_profile.get("university", "")) ==
+                 _normalize_major(o.institution_required))
+            and _normalize_major(self.student_profile.get("university", "")) not in
+                {_normalize_major(name) for name in o.excluded_institutions}
+            and (not o.target_identities or
+                 (include_restricted and o.identity_hits(self.student_profile) > 0))
         ]
         matched = [o for o in candidates if o.matches_profile(self.student_profile)]
         for opp in matched:
@@ -247,7 +279,7 @@ class ResearchOpportunityAgent:
         matched.sort(key=lambda x: x.priority_score, reverse=True)
         for opp in matched:
             opp.deadline, opp.days_until_deadline = _parse_deadline_rolling(opp.deadline)
-        return matched
+        return [opp for opp in matched if opp.days_until_deadline >= 0]
 
     def _drop_duplicates(self):
         """Keep the first entry for each program; catalog methods can overlap."""
@@ -260,6 +292,113 @@ class ResearchOpportunityAgent:
             seen.add(opp.name)
             unique.append(opp)
         self.opportunities = unique
+
+    def add_reviewed_programs(self):
+        """Official pages reviewed for the stated cycle; see eligibility notes."""
+        common = dict(
+            compensation_type="Stipend", duration="Summer",
+            gpa_min=0, gpa_preferred=0,
+            housing_provided=False, travel_covered=False,
+            category="University", competitiveness="High",
+            application_tips="Confirm eligibility and submission instructions on the official page.",
+            verified_on="2026-12-26",
+        )
+        self.opportunities.extend([
+            ResearchOpportunity(
+                **common, stipend_amount=0, name="DOE Science Undergraduate Laboratory Internships (SULI)",
+                organization="U.S. Department of Energy", research_area="STEM and science policy",
+                location="DOE national laboratories", deadline="January 6, 2027",
+                majors=["Physics", "Chemistry", "Engineering", "Computer Science",
+                        "Mathematics", "Biology", "Environmental Science"],
+                eligible_years=["Freshman", "Sophomore", "Junior", "Senior"],
+                description="Mentored research at participating DOE laboratories.",
+                application_url="https://science.osti.gov/wdts/suli/key-Dates",
+                eligibility_notes="Summer 2027 deadline: 5 p.m. ET. Check citizenship, enrollment and STEM coursework requirements.",
+            ),
+            ResearchOpportunity(
+                **common, stipend_amount=8000, name="Columbia IICD Summer Research Program",
+                organization="Columbia University", research_area="Cancer and mathematical sciences",
+                location="New York, NY", deadline="February 1, 2027",
+                majors=["Mathematics", "Computer Science", "Statistics", "Biology",
+                        "Data Science", "Engineering", "Biochemistry"],
+                eligible_years=["Freshman", "Sophomore", "Junior", "Senior"],
+                description="Ten-week mentored research program; $8,000 stipend.",
+                application_url="https://cancerdynamics.columbia.edu/summer-research-internship",
+                excluded_institutions=["Columbia University", "Columbia", "Barnard College", "Barnard"],
+                eligibility_notes="Deadline 11:59 p.m. ET. Not open to Columbia/Barnard students or students graduating before fall 2027. Work authorization required.",
+            ),
+            ResearchOpportunity(
+                **{**common, "housing_provided": True, "travel_covered": True},
+                stipend_amount=0, name="Colorado College MCURE",
+                organization="Colorado College", research_area="Mathematics and computational biology",
+                location="Colorado Springs, CO", deadline="February 15, 2027",
+                majors=["Mathematics", "Applied Mathematics", "Computer Science", "Statistics"],
+                eligible_years=["Freshman", "Sophomore", "Junior", "Senior"],
+                description="Summer research in mathematical and computational modeling.",
+                application_url="https://www.coloradocollege.edu/academics/dept/mathcs/mcure/mcure2027.html",
+                eligibility_notes="Full consideration by February 15. US college enrollment and specified math coursework or Python experience required.",
+            ),
+            ResearchOpportunity(
+                **common, stipend_amount=0, name="Harvard Summer Humanities and Arts Research Program",
+                organization="Harvard University", research_area="Humanities and arts",
+                location="Cambridge, MA", deadline="February 1, 2027",
+                majors=["History", "Art History", "English", "Art", "Literature", "Philosophy"],
+                eligible_years=["Freshman", "Sophomore", "Junior", "Senior"],
+                description="Faculty-mentored humanities and arts research.",
+                application_url="https://uraf.harvard.edu/sharp",
+                institution_required="Harvard University",
+                eligibility_notes="Continuing Harvard College undergraduates only. Deadline noon ET.",
+            ),
+            ResearchOpportunity(
+                **common, stipend_amount=5000, name="UChicago Business Research - Chicago",
+                organization="University of Chicago", research_area="Business research and analysis",
+                location="Chicago, IL", deadline="February 15, 2027",
+                majors=["Business", "Business Administration", "Economics", "Finance", "Management"],
+                eligible_years=["Freshman", "Sophomore"],
+                description="Research internships with professors in the Chicago area; $5,000 stipend.",
+                application_url="https://careeradvancement.uchicago.edu/student-opportunities/internships/internship-programs/business-specialized-internship-programs/",
+                institution_required="University of Chicago",
+                eligibility_notes="First- and second-year students; deadline applies to cycle 2.",
+            ),
+            ResearchOpportunity(
+                **common, stipend_amount=0, name="Columbia Business School Summer Research Internship",
+                organization="Columbia Business School", research_area="Business and economics",
+                location="New York, NY", deadline="December 31, 2026",
+                majors=["Business", "Business Administration", "Economics", "Finance",
+                        "Management", "Accounting", "Marketing", "Statistics", "Mathematics",
+                        "Computer Science", "Psychology"],
+                eligible_years=["Sophomore", "Junior"],
+                description="Paid research with business faculty. Pay is hourly; housing is not provided.",
+                application_url="https://business.columbia.edu/research-resources/research-opportunities/summer-research-internship",
+                eligibility_notes="Designed for rising juniors and seniors at US institutions. Rolling review; statistics or econometrics and software experience expected.",
+            ),
+            ResearchOpportunity(
+                **common, stipend_amount=6000, name="Carnegie Mellon Summer Program for Undergraduate Researchers",
+                organization="Carnegie Mellon University", research_area="Developmental psychology",
+                location="Pittsburgh, PA", deadline="January 30, 2027",
+                majors=["Psychology", "Cognitive Science", "Developmental Psychology"],
+                eligible_years=["Sophomore", "Junior"],
+                description="Eight weeks of mentored developmental psychology research.",
+                application_url="https://www.cmu.edu/dietrich/psychology/spur/",
+                eligibility_notes="Pittsburgh residents or local students staying in Pittsburgh; US citizens, nationals or permanent residents only.",
+            ),
+            ResearchOpportunity(
+                **{**common, "gpa_min": 3.0, "gpa_preferred": 3.0,
+                   "housing_provided": True, "travel_covered": True},
+                stipend_amount=0, name="Harvard Biological Sciences in Public Health Summer Internship",
+                organization="Harvard T.H. Chan School of Public Health", research_area="Biological sciences and public health",
+                location="Boston, MA", deadline="February 5, 2027",
+                majors=["Biology", "Biochemistry", "Public Health", "Neuroscience"],
+                eligible_years=["Sophomore", "Junior"],
+                description="Eight weeks of faculty-mentored biological research with housing and travel support.",
+                application_url="https://hsph.harvard.edu/fellowship-special-program/biological-sciences-undergraduate-summer-internship/",
+                eligibility_notes="GPA 3.0+, biology coursework, US citizenship or permanent residency, and first-generation or economically disadvantaged background required.",
+            ),
+        ])
+        statuses, checked_on = _link_statuses()
+        for opportunity in self.opportunities:
+            opportunity.link_status = statuses.get(opportunity.application_url, "unchecked")
+            opportunity.link_checked_on = checked_on if opportunity.application_url in statuses else None
 
     def add_federal_reu_programs(self):
         self.opportunities.extend([

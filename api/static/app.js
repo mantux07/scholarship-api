@@ -525,7 +525,7 @@ function displayResearchResults(data, formData) {
                 <div class="detail-item"><span class="detail-label">Duration</span><span class="detail-value">${opp.duration}</span></div>
                 <div class="detail-item"><span class="detail-label">Location</span><span class="detail-value">${opp.location}</span></div>
                 <div class="detail-item"><span class="detail-label">Deadline</span><span class="detail-value">${opp.deadline}</span></div>
-                <div class="detail-item"><span class="detail-label">GPA Requirement</span><span class="detail-value">${opp.gpa_min}+ / Preferred: ${opp.gpa_preferred}</span></div>
+                <div class="detail-item"><span class="detail-label">GPA Requirement</span><span class="detail-value">${opp.gpa_min > 0 ? `${opp.gpa_min}+ / Preferred: ${opp.gpa_preferred}` : 'Check official requirements'}</span></div>
                 <div class="detail-item"><span class="detail-label">Competition Level</span><span class="badge ${competitivenessClass}">${opp.competitiveness}</span></div>
             </div>
 
@@ -538,9 +538,12 @@ function displayResearchResults(data, formData) {
                 <p><strong>🔬 Research Area:</strong> ${opp.research_area}</p>
                 <p><strong>📝 Description:</strong> ${opp.description}</p>
                 <p><strong>💡 Application Tips:</strong> ${opp.application_tips}</p>
+                ${opp.eligibility_notes ? `<p><strong>Eligibility notes:</strong> ${opp.eligibility_notes}</p>` : ''}
+                ${opp.verified_on ? `<p><strong>Official page reviewed:</strong> ${opp.verified_on}. Confirm current status before applying.</p>` : ''}
+                ${opp.link_status === 'restricted' ? '<p>Automated link check was blocked; open the official page to confirm availability.</p>' : ''}
             </div>
 
-            <a href="${opp.application_url}" target="_blank" class="apply-btn">🔗 Apply Now</a>
+            <a href="${opp.application_url}" target="_blank" rel="noopener noreferrer" class="apply-btn">Visit official program page</a>
         `;
         list.appendChild(card);
     });

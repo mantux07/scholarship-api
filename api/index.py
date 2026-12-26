@@ -474,6 +474,10 @@ def _opportunity_to_dict(o) -> dict:
         'competitiveness': o.competitiveness,
         'priority_score': o.priority_score,
         'restricted_eligibility': bool(o.target_identities),
+        'verified_on': o.verified_on,
+        'eligibility_notes': o.eligibility_notes,
+        'link_status': o.link_status,
+        'link_checked_on': o.link_checked_on,
     }
 
 
